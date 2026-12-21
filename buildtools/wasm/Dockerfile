@@ -1,21 +1,24 @@
-FROM debian:13-slim
+FROM debian:13-slim AS build
 
-RUN apt-get update && apt-get install -y binaryen build-essential curl git jq unzip xz-utils zstd
+RUN apt-get update && apt-get install -y build-essential curl git jq libffi-dev libgmp-dev libncurses-dev unzip xz-utils zlib1g-dev zstd
 
 WORKDIR /ghc
-# Use version before tail call extension usage
-RUN curl -f -L --retry 5 https://gitlab.haskell.org/haskell-wasm/ghc-wasm-meta/-/archive/ada3b8fa0f763e4dccb2b1f6bbf2518bff2a7c6e/ghc-wasm-meta-ada3b8fa0f763e4dccb2b1f6bbf2518bff2a7c6e.tar.gz | tar xz --strip-components=1
-RUN ./setup.sh
+RUN curl -fL --retry 5 https://github.com/haskell-wasm/ghc-wasm-meta/archive/5f0010a1fcad8bcbf6526be245d0aed0ff4b066e.tar.gz | tar xz --strip-components=1
+RUN FLAVOUR=9.14 ./setup.sh
 
 WORKDIR /workspace
-ADD buildtools/wasm/version.txt version.txt
-ADD buildtools/wasm/patch.txt patch.txt
-RUN curl -L https://github.com/hadolint/hadolint/archive/28fc39f92e2768d8cc9f94d6e2fc16bd4397f092.tar.gz | tar -xz --strip-components 1 -C /workspace
-RUN patch -p1 < patch.txt
+COPY buildtools/wasm/version.txt version.txt
+RUN curl -fL --retry 5 "https://github.com/hadolint/hadolint/archive/refs/tags/$(cat version.txt).tar.gz" | tar xz --strip-components=1
 
-RUN . ~/.ghc-wasm/env && wasm32-wasi-cabal update && wasm32-wasi-cabal build --allow-newer --dependencies-only
-RUN . ~/.ghc-wasm/env && wasm32-wasi-cabal build --ghc-options='-single-threaded -with-rtsopts="-A4m"' --allow-newer exe:hadolint
+# Use GHC's matching Cabal and Cabal-syntax. GHC 9.14 ships containers 0.8
+# and needs parallel 3.3. Cabal also solves ghc-experimental for the JS reactor.
+RUN --mount=type=cache,target=/root/.ghc-wasm/.cabal/store \
+  . ~/.ghc-wasm/env && wasm32-wasi-cabal build exe:hadolint \
+  --constraint="Cabal installed" \
+  --allow-newer=hadolint:containers,language-docker:containers,hadolint:parallel,hadolint:ghc-experimental
+RUN . ~/.ghc-wasm/env && wasm-opt --enable-tail-call -Oz --converge -o hadolint.wasm \
+  dist-newstyle/build/wasm32-wasi/ghc-*/hadolint-*/x/hadolint/build/hadolint/hadolint.wasm
 
-RUN wasm-opt -o hadolint.wasm --flatten --rereloop --converge -O3 dist-newstyle/build/wasm32-wasi/ghc-*/hadolint-*/x/hadolint/build/hadolint/hadolint.wasm
-
+FROM debian:13-slim
+COPY --from=build /workspace/hadolint.wasm /hadolint.wasm
 CMD ["cp", "hadolint.wasm", "/out/"]
